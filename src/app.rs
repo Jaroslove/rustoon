@@ -1028,12 +1028,31 @@ impl RustoonApp {
         ui.label("Pieces Library:");
 
         egui::ScrollArea::vertical()
-            .max_height(200.0)
+            .max_height(150.0)
             .show(ui, |ui| {
-                for (idx, piece) in rig.pieces.iter().enumerate() {
+                for (idx, piece) in rig.pieces.iter_mut().enumerate() {
                     let is_selected = self.selected_piece == Some(idx);
-                    if ui.selectable_label(is_selected, &piece.name).clicked() {
-                        self.selected_piece = Some(idx);
+                    ui.horizontal(|ui| {
+                        if ui.selectable_label(is_selected, &piece.name).clicked() {
+                            self.selected_piece = Some(idx);
+                        }
+                        ui.checkbox(&mut piece.visible, "👁");
+                    });
+
+                    if is_selected {
+                        ui.horizontal(|ui| {
+                            ui.label("Pivot X:");
+                            ui.add(
+                                egui::Slider::new(&mut piece.pivot_x, 0.0..=1.0).show_value(true),
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Pivot Y:");
+                            ui.add(
+                                egui::Slider::new(&mut piece.pivot_y, 0.0..=1.0).show_value(true),
+                            );
+                        });
+                        self.dirty[self.current_frame] = true;
                     }
                 }
             });
@@ -1059,6 +1078,26 @@ impl RustoonApp {
         }
 
         ui.separator();
+        ui.label("Interpolation:");
+        egui::ComboBox::from_id_source("interp_type")
+            .selected_text(format!("{:?}", rig.interpolation))
+            .show_ui(ui, |ui| {
+                use crate::rig::InterpolationType;
+                ui.selectable_value(&mut rig.interpolation, InterpolationType::Linear, "Linear");
+                ui.selectable_value(&mut rig.interpolation, InterpolationType::EaseIn, "Ease In");
+                ui.selectable_value(
+                    &mut rig.interpolation,
+                    InterpolationType::EaseOut,
+                    "Ease Out",
+                );
+                ui.selectable_value(
+                    &mut rig.interpolation,
+                    InterpolationType::EaseInOut,
+                    "Ease In/Out",
+                );
+            });
+
+        ui.separator();
         ui.label("Transform Mode:");
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.transform_mode, TransformMode::Move, "Move");
@@ -1082,29 +1121,114 @@ impl RustoonApp {
         ui.label("Instances in Current Frame:");
 
         if self.current_frame < rig.frames.len() {
-            let frame = &mut rig.frames[self.current_frame];
-            for (idx, transform) in frame.transforms.iter_mut().enumerate() {
-                let is_selected = self.selected_transform == Some(idx);
-                ui.horizontal(|ui| {
-                    if transform.piece_index < rig.pieces.len() {
-                        let piece_name = &rig.pieces[transform.piece_index].name;
-                        if ui.selectable_label(is_selected, piece_name).clicked() {
-                            self.selected_transform = Some(idx);
-                        }
+            let is_keyframe = rig.frames[self.current_frame].is_keyframe;
+            ui.checkbox(
+                &mut rig.frames[self.current_frame].is_keyframe,
+                "🔑 Keyframe",
+            );
 
-                        if is_selected {
-                            ui.label(format!(
-                                "x:{:.0} y:{:.0} r:{:.1}°",
-                                transform.x,
-                                transform.y,
-                                transform.rotation.to_degrees()
-                            ));
-                        }
+            let frame = &mut rig.frames[self.current_frame];
+
+            egui::ScrollArea::vertical()
+                .max_height(200.0)
+                .show(ui, |ui| {
+                    let transforms_len = frame.transforms.len(); // immutable borrow, done before any mutable borrow
+                    for (idx, transform) in frame.transforms.iter_mut().enumerate() {
+                        let is_selected = self.selected_transform == Some(idx);
+
+                        ui.group(|ui| {
+                            if transform.piece_index < rig.pieces.len() {
+                                let piece_name = &rig.pieces[transform.piece_index].name;
+                                if ui.selectable_label(is_selected, piece_name).clicked() {
+                                    self.selected_transform = Some(idx);
+                                }
+
+                                if is_selected {
+                                    ui.add(
+                                        egui::Slider::new(
+                                            &mut transform.x,
+                                            0.0..=self.anim.width as f32,
+                                        )
+                                        .text("X"),
+                                    );
+                                    ui.add(
+                                        egui::Slider::new(
+                                            &mut transform.y,
+                                            0.0..=self.anim.height as f32,
+                                        )
+                                        .text("Y"),
+                                    );
+
+                                    let mut rot_deg = transform.rotation.to_degrees();
+                                    if ui
+                                        .add(
+                                            egui::Slider::new(&mut rot_deg, -180.0..=180.0)
+                                                .text("Rotation"),
+                                        )
+                                        .changed()
+                                    {
+                                        transform.rotation = rot_deg.to_radians();
+                                    }
+
+                                    ui.add(
+                                        egui::Slider::new(&mut transform.scale_x, 0.1..=3.0)
+                                            .text("Scale X"),
+                                    );
+                                    ui.add(
+                                        egui::Slider::new(&mut transform.scale_y, 0.1..=3.0)
+                                            .text("Scale Y"),
+                                    );
+                                    ui.add(
+                                        egui::Slider::new(&mut transform.z_order, -10..=10)
+                                            .text("Z-Order"),
+                                    );
+
+                                    // Parent/child hierarchy
+                                    ui.horizontal(|ui| {
+                                        ui.label("Parent:");
+                                        let parent_text = if let Some(p) = transform.parent_index {
+                                            format!("Instance {}", p)
+                                        } else {
+                                            "None".to_string()
+                                        };
+                                        egui::ComboBox::from_id_source(format!("parent_{}", idx))
+                                            .selected_text(parent_text)
+                                            .show_ui(ui, |ui| {
+                                                if ui
+                                                    .selectable_label(
+                                                        transform.parent_index.is_none(),
+                                                        "None",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    transform.parent_index = None;
+                                                }
+                                                for i in 0..transforms_len {
+                                                    // use precomputed length
+                                                    if i != idx {
+                                                        if ui
+                                                            .selectable_label(
+                                                                transform.parent_index == Some(i),
+                                                                format!("Instance {}", i),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            transform.parent_index = Some(i);
+                                                        }
+                                                    }
+                                                }
+                                            });
+                                    });
+
+                                    self.dirty[self.current_frame] = true;
+                                }
+                            }
+                        });
                     }
                 });
-            }
         }
 
+        ui.separator();
         if ui.button("🎬 Render Rig to Animation").clicked() {
             self.render_rig_to_animation();
         }
