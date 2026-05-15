@@ -1,8 +1,12 @@
 use eframe::egui::{self, Color32, ColorImage, Pos2, Rect, Sense, TextureHandle, Vec2};
 use std::collections::VecDeque;
 
-use crate::animation::Animation;
-use crate::export::{export_gif, export_png_sequence, load_project, save_project};
+use crate::animation::{Animation, Layer};
+use crate::export::{
+    export_gif, export_mp4, export_png_sequence, ffmpeg_version, load_project, save_project,
+    Mp4Settings,
+};
+use crate::rig::{Piece, Rig};
 use crate::tools::{
     draw_ellipse, draw_line, draw_rect, erase_line, flood_fill, PixelSnapshot, Tool,
 };
@@ -16,7 +20,7 @@ pub struct RustoonApp {
 
     // Tool state
     tool: Tool,
-    color: [f32; 4],   // RGBA 0..1
+    color: [f32; 4], // RGBA 0..1
     brush_size: f32,
 
     // Stroke tracking
@@ -53,6 +57,26 @@ pub struct RustoonApp {
     new_height: u32,
     new_fps: f32,
     new_name: String,
+
+    // MP4 export dialog
+    show_mp4_dialog: bool,
+    mp4_settings: Mp4Settings,
+    mp4_ffmpeg_version: String, // cached on dialog open
+    mp4_export_error: String,
+
+    // Rigging system
+    rig_mode: bool, // false = drawing mode, true = rigging mode
+    rig: Option<Rig>,
+    selected_piece: Option<usize>,     // Selected piece in library
+    selected_transform: Option<usize>, // Selected instance in current frame
+    transform_mode: TransformMode,
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum TransformMode {
+    Move,
+    Rotate,
+    Scale,
 }
 
 impl RustoonApp {
@@ -87,6 +111,15 @@ impl RustoonApp {
             new_height: 270,
             new_fps: 12.0,
             new_name: String::from("Untitled"),
+            show_mp4_dialog: false,
+            mp4_settings: Mp4Settings::default(),
+            mp4_ffmpeg_version: String::new(),
+            mp4_export_error: String::new(),
+            rig_mode: false,
+            rig: None,
+            selected_piece: None,
+            selected_transform: None,
+            transform_mode: TransformMode::Move,
         }
     }
 
@@ -212,20 +245,27 @@ impl RustoonApp {
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
-                egui::Grid::new("new_grid").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
-                    ui.label("Name");
-                    ui.text_edit_singleline(&mut self.new_name);
-                    ui.end_row();
-                    ui.label("Width");
-                    ui.add(egui::DragValue::new(&mut self.new_width).range(64..=3840));
-                    ui.end_row();
-                    ui.label("Height");
-                    ui.add(egui::DragValue::new(&mut self.new_height).range(64..=2160));
-                    ui.end_row();
-                    ui.label("FPS");
-                    ui.add(egui::DragValue::new(&mut self.new_fps).range(1.0..=60.0).speed(0.5));
-                    ui.end_row();
-                });
+                egui::Grid::new("new_grid")
+                    .num_columns(2)
+                    .spacing([12.0, 8.0])
+                    .show(ui, |ui| {
+                        ui.label("Name");
+                        ui.text_edit_singleline(&mut self.new_name);
+                        ui.end_row();
+                        ui.label("Width");
+                        ui.add(egui::DragValue::new(&mut self.new_width).range(64..=3840));
+                        ui.end_row();
+                        ui.label("Height");
+                        ui.add(egui::DragValue::new(&mut self.new_height).range(64..=2160));
+                        ui.end_row();
+                        ui.label("FPS");
+                        ui.add(
+                            egui::DragValue::new(&mut self.new_fps)
+                                .range(1.0..=60.0)
+                                .speed(0.5),
+                        );
+                        ui.end_row();
+                    });
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if ui.button("Create").clicked() {
@@ -249,6 +289,201 @@ impl RustoonApp {
                     }
                 });
             });
+    }
+
+    fn show_mp4_export_dialog(&mut self, ctx: &egui::Context) {
+        if !self.show_mp4_dialog {
+            return;
+        }
+
+        let mut open = true;
+        egui::Window::new("Export MP4")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .min_width(420.0)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                // ffmpeg availability banner
+                if self.mp4_ffmpeg_version.is_empty() {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(200, 80, 40),
+                        "⚠ ffmpeg not detected on PATH",
+                    );
+                } else {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(40, 160, 80),
+                        format!("✔ {}", self.mp4_ffmpeg_version),
+                    );
+                }
+                ui.add_space(6.0);
+
+                egui::Grid::new("mp4_grid")
+                    .num_columns(2)
+                    .spacing([16.0, 8.0])
+                    .show(ui, |ui| {
+                        ui.label("Codec");
+                        egui::ComboBox::from_id_source("codec_cb")
+                            .selected_text(&self.mp4_settings.codec)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut self.mp4_settings.codec,
+                                    "libx264".into(),
+                                    "libx264 — H.264 (broadest compatibility)",
+                                );
+                                ui.selectable_value(
+                                    &mut self.mp4_settings.codec,
+                                    "libx265".into(),
+                                    "libx265 — H.265 / HEVC (smaller file)",
+                                );
+                                ui.selectable_value(
+                                    &mut self.mp4_settings.codec,
+                                    "libvpx-vp9".into(),
+                                    "libvpx-vp9 — VP9 (open, good quality)",
+                                );
+                            });
+                        ui.end_row();
+
+                        ui.label("Quality (CRF)");
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::Slider::new(&mut self.mp4_settings.crf, 0..=51)
+                                    .show_value(true),
+                            );
+                            ui.label(if self.mp4_settings.crf <= 18 {
+                                "🟢 high"
+                            } else if self.mp4_settings.crf <= 28 {
+                                "🟡 medium"
+                            } else {
+                                "🔴 low"
+                            });
+                        });
+                        ui.end_row();
+
+                        ui.label("Pixel format");
+                        egui::ComboBox::from_id_source("pixfmt_cb")
+                            .selected_text(&self.mp4_settings.pix_fmt)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut self.mp4_settings.pix_fmt,
+                                    "yuv420p".into(),
+                                    "yuv420p — best compatibility",
+                                );
+                                ui.selectable_value(
+                                    &mut self.mp4_settings.pix_fmt,
+                                    "yuv444p".into(),
+                                    "yuv444p — no chroma subsampling",
+                                );
+                                ui.selectable_value(
+                                    &mut self.mp4_settings.pix_fmt,
+                                    "yuv420p10le".into(),
+                                    "yuv420p10le — 10-bit",
+                                );
+                            });
+                        ui.end_row();
+
+                        ui.label("Background");
+                        ui.horizontal(|ui| {
+                            // Inline hex color edit + live swatch
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.mp4_settings.bg_color)
+                                    .desired_width(80.0)
+                                    .hint_text("ffffff"),
+                            );
+                            // Render a small swatch
+                            if let Some([r, g, b]) = parse_hex_swatch(&self.mp4_settings.bg_color) {
+                                let (swatch_rect, _) = ui.allocate_exact_size(
+                                    egui::Vec2::new(24.0, 18.0),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().rect_filled(
+                                    swatch_rect,
+                                    3.0,
+                                    egui::Color32::from_rgb(r, g, b),
+                                );
+                                ui.painter().rect_stroke(
+                                    swatch_rect,
+                                    3.0,
+                                    egui::Stroke::new(0.5, egui::Color32::from_gray(120)),
+                                );
+                            }
+                            ui.label("hex (composited under transparent pixels)");
+                        });
+                        ui.end_row();
+
+                        ui.label("Extra flags");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.mp4_settings.extra_flags)
+                                .desired_width(260.0)
+                                .hint_text("-movflags +faststart"),
+                        );
+                        ui.end_row();
+                    });
+
+                ui.add_space(4.0);
+                ui.separator();
+                ui.add_space(4.0);
+
+                // Info line
+                let total_ticks: u32 = self.anim.frames.iter().map(|f| f.hold).sum();
+                ui.label(format!(
+                    "{} animation frames  ·  {} total ticks  ·  {:.2}s  ·  {}×{}  ·  {}fps",
+                    self.anim.frame_count(),
+                    total_ticks,
+                    self.anim.total_duration(),
+                    self.anim.width,
+                    self.anim.height,
+                    self.anim.fps,
+                ));
+                ui.add_space(6.0);
+
+                if !self.mp4_export_error.is_empty() {
+                    egui::ScrollArea::vertical()
+                        .max_height(100.0)
+                        .show(ui, |ui| {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(200, 60, 40),
+                                &self.mp4_export_error,
+                            );
+                        });
+                    ui.add_space(4.0);
+                }
+
+                ui.horizontal(|ui| {
+                    let export_enabled = !self.mp4_ffmpeg_version.is_empty();
+                    if ui
+                        .add_enabled(export_enabled, egui::Button::new("🎬 Export…"))
+                        .clicked()
+                    {
+                        let settings = self.mp4_settings.clone();
+                        if let Some(path) = rfd::FileDialog::new()
+                            .add_filter("MP4 video", &["mp4"])
+                            .set_file_name(format!("{}.mp4", self.anim.name))
+                            .save_file()
+                        {
+                            match export_mp4(&self.anim, &path, &settings) {
+                                Ok(_) => {
+                                    self.status_msg = format!("MP4 exported → {:?}", path);
+                                    self.mp4_export_error.clear();
+                                    self.show_mp4_dialog = false;
+                                }
+                                Err(e) => {
+                                    self.mp4_export_error = e.0;
+                                }
+                            }
+                        }
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.show_mp4_dialog = false;
+                        self.mp4_export_error.clear();
+                    }
+                });
+            });
+
+        if !open {
+            self.show_mp4_dialog = false;
+            self.mp4_export_error.clear();
+        }
     }
 
     fn show_toolbar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -318,12 +553,16 @@ impl RustoonApp {
             // Undo / Redo
             let can_undo = !self.undo_stacks[self.current_frame].is_empty();
             let can_redo = !self.redo_stacks[self.current_frame].is_empty();
-            if ui.add_enabled(can_undo, egui::Button::new("↩ Undo")).clicked()
+            if ui
+                .add_enabled(can_undo, egui::Button::new("↩ Undo"))
+                .clicked()
                 || ctx.input(|i| i.key_pressed(egui::Key::Z) && i.modifiers.ctrl)
             {
                 self.undo();
             }
-            if ui.add_enabled(can_redo, egui::Button::new("↪ Redo")).clicked()
+            if ui
+                .add_enabled(can_redo, egui::Button::new("↪ Redo"))
+                .clicked()
                 || ctx.input(|i| i.key_pressed(egui::Key::Y) && i.modifiers.ctrl)
             {
                 self.redo();
@@ -334,7 +573,11 @@ impl RustoonApp {
     fn show_timeline(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             // Playback controls
-            let play_label = if self.playing { "⏸ Pause" } else { "▶ Play" };
+            let play_label = if self.playing {
+                "⏸ Pause"
+            } else {
+                "▶ Play"
+            };
             if ui.button(play_label).clicked() {
                 self.playing = !self.playing;
                 if self.playing {
@@ -360,7 +603,11 @@ impl RustoonApp {
 
             ui.separator();
             ui.label("FPS:");
-            ui.add(egui::DragValue::new(&mut self.anim.fps).range(1.0..=60.0).speed(0.5));
+            ui.add(
+                egui::DragValue::new(&mut self.anim.fps)
+                    .range(1.0..=60.0)
+                    .speed(0.5),
+            );
 
             ui.separator();
             ui.checkbox(&mut self.onion_skin, "Onion skin");
@@ -381,10 +628,8 @@ impl RustoonApp {
             ui.horizontal(|ui| {
                 for fi in 0..self.anim.frame_count() {
                     let is_current = fi == self.current_frame;
-                    let (rect, resp) = ui.allocate_exact_size(
-                        Vec2::new(64.0, 48.0),
-                        Sense::click(),
-                    );
+                    let (rect, resp) =
+                        ui.allocate_exact_size(Vec2::new(64.0, 48.0), Sense::click());
 
                     let painter = ui.painter_at(rect);
                     let bg = if is_current {
@@ -494,8 +739,7 @@ impl RustoonApp {
         let canvas_rect =
             Rect::from_min_size(ui.min_rect().min + offset, Vec2::new(canvas_w, canvas_h));
 
-        let (resp, painter) =
-            ui.allocate_painter(available, Sense::click_and_drag());
+        let (resp, painter) = ui.allocate_painter(available, Sense::click_and_drag());
 
         // Checkerboard background
         let checker_size = 16.0;
@@ -509,7 +753,8 @@ impl RustoonApp {
                     Color32::from_gray(160)
                 };
                 let r = Rect::from_min_size(
-                    canvas_rect.min + Vec2::new(col as f32 * checker_size, row as f32 * checker_size),
+                    canvas_rect.min
+                        + Vec2::new(col as f32 * checker_size, row as f32 * checker_size),
                     Vec2::splat(checker_size),
                 )
                 .intersect(canvas_rect);
@@ -530,7 +775,11 @@ impl RustoonApp {
         }
 
         // Border around canvas
-        painter.rect_stroke(canvas_rect, 0.0, egui::Stroke::new(1.0, Color32::from_gray(100)));
+        painter.rect_stroke(
+            canvas_rect,
+            0.0,
+            egui::Stroke::new(1.0, Color32::from_gray(100)),
+        );
 
         // Handle pan with middle mouse or space+drag
         let is_panning = ctx.input(|i| i.key_down(egui::Key::Space));
@@ -589,14 +838,27 @@ impl RustoonApp {
                             Tool::Pen | Tool::Brush => {
                                 draw_line(
                                     &mut self.anim.frames[fi].layers[li],
-                                    px, py, px, py, w, h, color, size,
+                                    px,
+                                    py,
+                                    px,
+                                    py,
+                                    w,
+                                    h,
+                                    color,
+                                    size,
                                 );
                                 self.dirty[fi] = true;
                             }
                             Tool::Eraser => {
                                 erase_line(
                                     &mut self.anim.frames[fi].layers[li],
-                                    px, py, px, py, w, h, size,
+                                    px,
+                                    py,
+                                    px,
+                                    py,
+                                    w,
+                                    h,
+                                    size,
                                 );
                                 self.dirty[fi] = true;
                             }
@@ -610,7 +872,14 @@ impl RustoonApp {
                                 Tool::Pen | Tool::Brush => {
                                     draw_line(
                                         &mut self.anim.frames[fi].layers[li],
-                                        lx, ly, px, py, w, h, color, size,
+                                        lx,
+                                        ly,
+                                        px,
+                                        py,
+                                        w,
+                                        h,
+                                        color,
+                                        size,
                                     );
                                     self.dirty[fi] = true;
                                     self.last_pos = Some((px, py));
@@ -618,7 +887,13 @@ impl RustoonApp {
                                 Tool::Eraser => {
                                     erase_line(
                                         &mut self.anim.frames[fi].layers[li],
-                                        lx, ly, px, py, w, h, size,
+                                        lx,
+                                        ly,
+                                        px,
+                                        py,
+                                        w,
+                                        h,
+                                        size,
                                     );
                                     self.dirty[fi] = true;
                                     self.last_pos = Some((px, py));
@@ -626,7 +901,8 @@ impl RustoonApp {
                                 Tool::Line | Tool::Rectangle | Tool::Ellipse => {
                                     // Preview: restore to pre-stroke state then draw shape
                                     if let Some(snap) = self.undo_stacks[fi].back() {
-                                        let mut tmp = self.anim.frames[fi].layers[li].pixels.clone();
+                                        let mut tmp =
+                                            self.anim.frames[fi].layers[li].pixels.clone();
                                         std::mem::swap(
                                             &mut tmp,
                                             &mut self.anim.frames[fi].layers[li].pixels,
@@ -635,11 +911,25 @@ impl RustoonApp {
                                         match self.tool {
                                             Tool::Line => draw_line(
                                                 &mut self.anim.frames[fi].layers[li],
-                                                sx, sy, px, py, w, h, color, size,
+                                                sx,
+                                                sy,
+                                                px,
+                                                py,
+                                                w,
+                                                h,
+                                                color,
+                                                size,
                                             ),
                                             Tool::Rectangle => draw_rect(
                                                 &mut self.anim.frames[fi].layers[li],
-                                                sx, sy, px, py, w, h, color, size,
+                                                sx,
+                                                sy,
+                                                px,
+                                                py,
+                                                w,
+                                                h,
+                                                color,
+                                                size,
                                             ),
                                             Tool::Ellipse => draw_ellipse(
                                                 &mut self.anim.frames[fi].layers[li],
@@ -647,12 +937,16 @@ impl RustoonApp {
                                                 (sy + py) / 2,
                                                 ((px - sx).abs() / 2).max(1),
                                                 ((py - sy).abs() / 2).max(1),
-                                                w, h, color, size,
+                                                w,
+                                                h,
+                                                color,
+                                                size,
                                             ),
                                             _ => {}
                                         }
                                         // Save preview, restore original
-                                        let preview = self.anim.frames[fi].layers[li].pixels.clone();
+                                        let preview =
+                                            self.anim.frames[fi].layers[li].pixels.clone();
                                         self.anim.frames[fi].layers[li].pixels = tmp;
                                         self.preview_pixels = Some(preview);
                                         self.dirty[fi] = true;
@@ -672,11 +966,25 @@ impl RustoonApp {
                                 match self.tool {
                                     Tool::Line => draw_line(
                                         &mut self.anim.frames[fi].layers[li],
-                                        sx, sy, px, py, w, h, color, size,
+                                        sx,
+                                        sy,
+                                        px,
+                                        py,
+                                        w,
+                                        h,
+                                        color,
+                                        size,
                                     ),
                                     Tool::Rectangle => draw_rect(
                                         &mut self.anim.frames[fi].layers[li],
-                                        sx, sy, px, py, w, h, color, size,
+                                        sx,
+                                        sy,
+                                        px,
+                                        py,
+                                        w,
+                                        h,
+                                        color,
+                                        size,
                                     ),
                                     Tool::Ellipse => draw_ellipse(
                                         &mut self.anim.frames[fi].layers[li],
@@ -684,7 +992,10 @@ impl RustoonApp {
                                         (sy + py) / 2,
                                         ((px - sx).abs() / 2).max(1),
                                         ((py - sy).abs() / 2).max(1),
-                                        w, h, color, size,
+                                        w,
+                                        h,
+                                        color,
+                                        size,
                                     ),
                                     _ => {}
                                 }
@@ -700,6 +1011,297 @@ impl RustoonApp {
             }
         }
     }
+
+    fn show_rig_panel(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Rig Mode");
+
+        if self.rig.is_none() {
+            if ui.button("Create New Rig").clicked() {
+                self.rig = Some(Rig::new(&self.anim.name, self.anim.width, self.anim.height));
+            }
+            return;
+        }
+
+        let rig = self.rig.as_mut().unwrap();
+
+        ui.separator();
+        ui.label("Pieces Library:");
+
+        egui::ScrollArea::vertical()
+            .max_height(150.0)
+            .show(ui, |ui| {
+                for (idx, piece) in rig.pieces.iter_mut().enumerate() {
+                    let is_selected = self.selected_piece == Some(idx);
+                    ui.horizontal(|ui| {
+                        if ui.selectable_label(is_selected, &piece.name).clicked() {
+                            self.selected_piece = Some(idx);
+                        }
+                        ui.checkbox(&mut piece.visible, "👁");
+                    });
+
+                    if is_selected {
+                        ui.horizontal(|ui| {
+                            ui.label("Pivot X:");
+                            ui.add(
+                                egui::Slider::new(&mut piece.pivot_x, 0.0..=1.0).show_value(true),
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Pivot Y:");
+                            ui.add(
+                                egui::Slider::new(&mut piece.pivot_y, 0.0..=1.0).show_value(true),
+                            );
+                        });
+                        self.dirty[self.current_frame] = true;
+                    }
+                }
+            });
+
+        ui.add_space(4.0);
+
+        if ui.button("➕ Create Piece from Current Layer").clicked() {
+            let fi = self.current_frame;
+            let li = self.current_layer;
+            if fi < self.anim.frames.len() && li < self.anim.frames[fi].layers.len() {
+                let layer = &self.anim.frames[fi].layers[li];
+                if let Some(piece) = Piece::from_layer_auto_crop(
+                    format!("Piece {}", rig.pieces.len() + 1),
+                    layer,
+                    self.anim.width,
+                    self.anim.height,
+                ) {
+                    let piece_idx = rig.add_piece(piece);
+                    self.selected_piece = Some(piece_idx);
+                    self.status_msg = "Piece created!".into();
+                }
+            }
+        }
+
+        ui.separator();
+        ui.label("Interpolation:");
+        egui::ComboBox::from_id_source("interp_type")
+            .selected_text(format!("{:?}", rig.interpolation))
+            .show_ui(ui, |ui| {
+                use crate::rig::InterpolationType;
+                ui.selectable_value(&mut rig.interpolation, InterpolationType::Linear, "Linear");
+                ui.selectable_value(&mut rig.interpolation, InterpolationType::EaseIn, "Ease In");
+                ui.selectable_value(
+                    &mut rig.interpolation,
+                    InterpolationType::EaseOut,
+                    "Ease Out",
+                );
+                ui.selectable_value(
+                    &mut rig.interpolation,
+                    InterpolationType::EaseInOut,
+                    "Ease In/Out",
+                );
+            });
+
+        ui.separator();
+        ui.label("Transform Mode:");
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.transform_mode, TransformMode::Move, "Move");
+            ui.selectable_value(&mut self.transform_mode, TransformMode::Rotate, "Rotate");
+            ui.selectable_value(&mut self.transform_mode, TransformMode::Scale, "Scale");
+        });
+
+        if let Some(piece_idx) = self.selected_piece {
+            if ui.button("Add Instance to Frame").clicked() {
+                rig.add_piece_instance(
+                    self.current_frame,
+                    piece_idx,
+                    self.anim.width as f32 / 2.0,
+                    self.anim.height as f32 / 2.0,
+                );
+                self.dirty[self.current_frame] = true;
+            }
+        }
+
+        ui.separator();
+        ui.label("Instances in Current Frame:");
+
+        if self.current_frame < rig.frames.len() {
+            let is_keyframe = rig.frames[self.current_frame].is_keyframe;
+            ui.checkbox(
+                &mut rig.frames[self.current_frame].is_keyframe,
+                "🔑 Keyframe",
+            );
+
+            let frame = &mut rig.frames[self.current_frame];
+
+            egui::ScrollArea::vertical()
+                .max_height(200.0)
+                .show(ui, |ui| {
+                    let transforms_len = frame.transforms.len(); // immutable borrow, done before any mutable borrow
+                    for (idx, transform) in frame.transforms.iter_mut().enumerate() {
+                        let is_selected = self.selected_transform == Some(idx);
+
+                        ui.group(|ui| {
+                            if transform.piece_index < rig.pieces.len() {
+                                let piece_name = &rig.pieces[transform.piece_index].name;
+                                if ui.selectable_label(is_selected, piece_name).clicked() {
+                                    self.selected_transform = Some(idx);
+                                }
+
+                                if is_selected {
+                                    ui.add(
+                                        egui::Slider::new(
+                                            &mut transform.x,
+                                            0.0..=self.anim.width as f32,
+                                        )
+                                        .text("X"),
+                                    );
+                                    ui.add(
+                                        egui::Slider::new(
+                                            &mut transform.y,
+                                            0.0..=self.anim.height as f32,
+                                        )
+                                        .text("Y"),
+                                    );
+
+                                    let mut rot_deg = transform.rotation.to_degrees();
+                                    if ui
+                                        .add(
+                                            egui::Slider::new(&mut rot_deg, -180.0..=180.0)
+                                                .text("Rotation"),
+                                        )
+                                        .changed()
+                                    {
+                                        transform.rotation = rot_deg.to_radians();
+                                    }
+
+                                    ui.add(
+                                        egui::Slider::new(&mut transform.scale_x, 0.1..=3.0)
+                                            .text("Scale X"),
+                                    );
+                                    ui.add(
+                                        egui::Slider::new(&mut transform.scale_y, 0.1..=3.0)
+                                            .text("Scale Y"),
+                                    );
+                                    ui.add(
+                                        egui::Slider::new(&mut transform.z_order, -10..=10)
+                                            .text("Z-Order"),
+                                    );
+
+                                    // Parent/child hierarchy
+                                    ui.horizontal(|ui| {
+                                        ui.label("Parent:");
+                                        let parent_text = if let Some(p) = transform.parent_index {
+                                            format!("Instance {}", p)
+                                        } else {
+                                            "None".to_string()
+                                        };
+                                        egui::ComboBox::from_id_source(format!("parent_{}", idx))
+                                            .selected_text(parent_text)
+                                            .show_ui(ui, |ui| {
+                                                if ui
+                                                    .selectable_label(
+                                                        transform.parent_index.is_none(),
+                                                        "None",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    transform.parent_index = None;
+                                                }
+                                                for i in 0..transforms_len {
+                                                    // use precomputed length
+                                                    if i != idx {
+                                                        if ui
+                                                            .selectable_label(
+                                                                transform.parent_index == Some(i),
+                                                                format!("Instance {}", i),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            transform.parent_index = Some(i);
+                                                        }
+                                                    }
+                                                }
+                                            });
+                                    });
+
+                                    self.dirty[self.current_frame] = true;
+                                }
+                            }
+                        });
+                    }
+                });
+        }
+
+        ui.separator();
+        if ui.button("🎬 Render Rig to Animation").clicked() {
+            self.render_rig_to_animation();
+        }
+    }
+
+    fn render_rig_to_animation(&mut self) {
+        if let Some(rig) = &self.rig {
+            for (fi, rig_frame) in rig.frames.iter().enumerate() {
+                if fi >= self.anim.frames.len() {
+                    break;
+                }
+
+                let rendered = rig.render_frame(fi);
+
+                // Create or update a layer for the rig output
+                let anim_frame = &mut self.anim.frames[fi];
+                if anim_frame.layers.is_empty() {
+                    anim_frame.layers.push(Layer::new(
+                        "Rig Output",
+                        self.anim.width,
+                        self.anim.height,
+                    ));
+                }
+
+                anim_frame.layers[0].pixels = rendered;
+                self.dirty[fi] = true;
+            }
+
+            self.status_msg = "Rig rendered to animation!".into();
+        }
+    }
+
+    fn update_rig_canvas(&mut self, ctx: &egui::Context) {
+        if !self.rig_mode || self.rig.is_none() {
+            return;
+        }
+
+        let rig = self.rig.as_ref().unwrap();
+        let rendered = rig.render_frame(self.current_frame);
+
+        let w = self.anim.width as usize;
+        let h = self.anim.height as usize;
+        let mut composite = vec![255u8; w * h * 4]; // White background
+
+        // Blend rendered rig
+        for i in (0..composite.len()).step_by(4) {
+            let src_a = rendered[i + 3] as f32 / 255.0;
+            if src_a > 0.0 {
+                for c in 0..3 {
+                    composite[i + c] = ((rendered[i + c] as f32 * src_a)
+                        + (composite[i + c] as f32 * (1.0 - src_a)))
+                        as u8;
+                }
+                composite[i + 3] = 255;
+            }
+        }
+
+        let color_image = egui::ColorImage::from_rgba_unmultiplied([w, h], &composite);
+        let tex = ctx.load_texture("rig_canvas", color_image, egui::TextureOptions::NEAREST);
+        self.textures[self.current_frame] = Some(tex);
+    }
+}
+
+/// Parse a hex color string for the background swatch in the MP4 dialog
+fn parse_hex_swatch(s: &str) -> Option<[u8; 3]> {
+    let s = s.trim_start_matches('#');
+    if s.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&s[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&s[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&s[4..6], 16).ok()?;
+    Some([r, g, b])
 }
 
 /// Alpha-blend src over dst (normal mode)
@@ -790,6 +1392,13 @@ impl eframe::App for RustoonApp {
             self.current_frame = self.current_frame.saturating_sub(1);
         }
 
+        // Update texture
+        if self.rig_mode {
+            self.update_rig_canvas(ctx);
+        } else {
+            self.update_texture(ctx);
+        }
+
         // Top menu bar
         egui::TopBottomPanel::top("menubar").show(ctx, |ui| {
             egui::menu::bar(ui, |ui| {
@@ -837,7 +1446,13 @@ impl eframe::App for RustoonApp {
                     if ui.button("Export PNG sequence…").clicked() {
                         if let Some(dir) = rfd::FileDialog::new().pick_folder() {
                             match export_png_sequence(&self.anim, &dir) {
-                                Ok(_) => self.status_msg = format!("Exported {} frames to {:?}", self.anim.frame_count(), dir),
+                                Ok(_) => {
+                                    self.status_msg = format!(
+                                        "Exported {} frames to {:?}",
+                                        self.anim.frame_count(),
+                                        dir
+                                    )
+                                }
                                 Err(e) => self.status_msg = format!("Export error: {e}"),
                             }
                         }
@@ -854,6 +1469,12 @@ impl eframe::App for RustoonApp {
                                 Err(e) => self.status_msg = format!("Export error: {e}"),
                             }
                         }
+                        ui.close_menu();
+                    }
+                    if ui.button("Export MP4…").clicked() {
+                        self.mp4_ffmpeg_version = ffmpeg_version().unwrap_or_default();
+                        self.mp4_export_error.clear();
+                        self.show_mp4_dialog = true;
                         ui.close_menu();
                     }
                 });
@@ -907,6 +1528,23 @@ impl eframe::App for RustoonApp {
                     }
                     ui.checkbox(&mut self.onion_skin, "Onion skin");
                 });
+
+                ui.menu_button("Mode", |ui| {
+                    if ui
+                        .selectable_label(!self.rig_mode, "🖌 Drawing Mode")
+                        .clicked()
+                    {
+                        self.rig_mode = false;
+                        ui.close_menu();
+                    }
+                    if ui
+                        .selectable_label(self.rig_mode, "🎭 Rigging Mode")
+                        .clicked()
+                    {
+                        self.rig_mode = true;
+                        ui.close_menu();
+                    }
+                });
             });
         });
 
@@ -939,12 +1577,16 @@ impl eframe::App for RustoonApp {
                 self.show_timeline(ui);
             });
 
-        // Layer panel (right side)
-        egui::SidePanel::right("layers")
+        // RIGHT SIDE PANEL - FIXED: Only one panel with proper ID
+        egui::SidePanel::right("right_panel") // Changed ID
             .min_width(140.0)
-            .max_width(200.0)
+            .max_width(280.0) // Increased for rig mode
             .show(ctx, |ui| {
-                self.show_layer_panel(ui);
+                if self.rig_mode {
+                    self.show_rig_panel(ui);
+                } else {
+                    self.show_layer_panel(ui);
+                }
             });
 
         // Main canvas
@@ -954,5 +1596,6 @@ impl eframe::App for RustoonApp {
 
         // Dialogs
         self.show_new_project_dialog(ctx);
+        self.show_mp4_export_dialog(ctx);
     }
 }

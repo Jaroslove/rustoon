@@ -1,6 +1,7 @@
 mod animation;
 mod app;
 mod export;
+mod rig;
 mod tools;
 
 use app::RustoonApp;
